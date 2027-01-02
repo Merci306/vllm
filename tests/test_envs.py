@@ -76,6 +76,15 @@ def test_log_model_inspection_is_not_compile_factor(
     assert "VLLM_LOG_MODEL_INSPECTION" not in envs.compile_factors()
 
 
+def test_float32_matmul_precision_is_not_compile_factor(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Captured via KernelConfig.float32_matmul_precision instead of envs.
+    monkeypatch.setenv("VLLM_FLOAT32_MATMUL_PRECISION", "high")
+
+    assert "VLLM_FLOAT32_MATMUL_PRECISION" not in envs.compile_factors()
+
+
 def test_frontend_and_install_envs_are_not_compile_factors(
     monkeypatch: pytest.MonkeyPatch,
 ):

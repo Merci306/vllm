@@ -83,6 +83,7 @@ from vllm.config.cache import (
 from vllm.config.device import Device
 from vllm.config.kernel import (
     PASSTHROUGH_ALL2ALL_BACKEND,
+    Float32MatmulPrecision,
     IrOpPriorityConfig,
     LinearBackend,
     MoEBackend,
@@ -583,6 +584,9 @@ class EngineArgs:
     linear_backend: LinearBackend = KernelConfig.linear_backend
     sparse_indexer_topk_backend: SparseIndexerTopkBackend = (
         KernelConfig.sparse_indexer_topk_backend
+    )
+    float32_matmul_precision: Float32MatmulPrecision | None = (
+        KernelConfig.float32_matmul_precision
     )
     all2all_backend: All2AllBackend = ParallelConfig.all2all_backend
     all2all_timeout_seconds: int | None = ParallelConfig.all2all_timeout_seconds
@@ -2012,6 +2016,11 @@ class EngineArgs:
         kernel_group.add_argument(
             "--sparse-indexer-topk-backend", **sparse_indexer_topk_kwargs
         )
+        float32_matmul_precision_kwargs = kernel_kwargs["float32_matmul_precision"]
+        float32_matmul_precision_kwargs["type"] = optional_type(str.lower)
+        kernel_group.add_argument(
+            "--float32-matmul-precision", **float32_matmul_precision_kwargs
+        )
 
         # vLLM arguments
         vllm_kwargs = get_kwargs(VllmConfig)
@@ -2461,6 +2470,61 @@ class EngineArgs:
         if self.log_level is not None:
             config = dataclasses.replace(config, log_level=self.log_level)
         return config
+
+    def create_kernel_config(self) -> KernelConfig:
+        kernel_config = copy.deepcopy(self.kernel_config)
+        if self.enable_flashinfer_autotune is not None:
+            if not is_runtime_default(kernel_config.enable_flashinfer_autotune):
+                raise ValueError(
+                    "enable_flashinfer_autotune and "
+                    "kernel_config.enable_flashinfer_autotune "
+                    "are mutually exclusive"
+                )
+            kernel_config.enable_flashinfer_autotune = self.enable_flashinfer_autotune
+        if self.enable_triton_autotune is not None:
+            if not is_runtime_default(kernel_config.enable_triton_autotune):
+                raise ValueError(
+                    "enable_triton_autotune and "
+                    "kernel_config.enable_triton_autotune "
+                    "are mutually exclusive"
+                )
+            kernel_config.enable_triton_autotune = self.enable_triton_autotune
+        if self.monokernel:
+            kernel_config.monokernel = True
+        if self.moe_backend != "auto":
+            kernel_config.moe_backend = self.moe_backend
+        if self.linear_backend != "auto":
+            kernel_config.linear_backend = self.linear_backend
+        if self.sparse_indexer_topk_backend != "auto":
+            kernel_config.sparse_indexer_topk_backend = self.sparse_indexer_topk_backend
+        if self.float32_matmul_precision is not None:
+            if kernel_config.float32_matmul_precision is not None:
+                raise ValueError(
+                    "float32_matmul_precision and "
+                    "kernel_config.float32_matmul_precision "
+                    "are mutually exclusive"
+                )
+            kernel_config.float32_matmul_precision = self.float32_matmul_precision
+
+        # Transfer top-level ir_op_priority into KernelConfig.ir_op_priority
+        for op_name, op_priority in asdict(self.ir_op_priority).items():
+            # Empty means unset
+            if not op_priority:
+                continue
+
+            # Priority cannot be set 2x for the same op
+            if getattr(kernel_config.ir_op_priority, op_name):
+                raise ValueError(
+                    f"Op priority for {op_name} specified via both ir_op_priority "
+                    f"and KernelConfig.ir_op_priority, only one allowed at a time."
+                )
+
+            # Set the attribute
+            setattr(kernel_config.ir_op_priority, op_name, op_priority)
+        if any(asdict(kernel_config.ir_op_priority).values()):
+            logger.warning_once(_IR_OP_PRIORITY_DEPRECATION_MESSAGE)
+
+        return kernel_config
 
     def create_engine_config(
         self,
@@ -3041,50 +3105,7 @@ class EngineArgs:
             )
         mamba_config.__post_init__()
 
-        # Kernel config overrides
-        kernel_config = copy.deepcopy(self.kernel_config)
-        if self.enable_flashinfer_autotune is not None:
-            if not is_runtime_default(kernel_config.enable_flashinfer_autotune):
-                raise ValueError(
-                    "enable_flashinfer_autotune and "
-                    "kernel_config.enable_flashinfer_autotune "
-                    "are mutually exclusive"
-                )
-            kernel_config.enable_flashinfer_autotune = self.enable_flashinfer_autotune
-        if self.enable_triton_autotune is not None:
-            if not is_runtime_default(kernel_config.enable_triton_autotune):
-                raise ValueError(
-                    "enable_triton_autotune and "
-                    "kernel_config.enable_triton_autotune "
-                    "are mutually exclusive"
-                )
-            kernel_config.enable_triton_autotune = self.enable_triton_autotune
-        if self.monokernel:
-            kernel_config.monokernel = True
-        if self.moe_backend != "auto":
-            kernel_config.moe_backend = self.moe_backend
-        if self.linear_backend != "auto":
-            kernel_config.linear_backend = self.linear_backend
-        if self.sparse_indexer_topk_backend != "auto":
-            kernel_config.sparse_indexer_topk_backend = self.sparse_indexer_topk_backend
-
-        # Transfer top-level ir_op_priority into KernelConfig.ir_op_priority
-        for op_name, op_priority in asdict(self.ir_op_priority).items():
-            # Empty means unset
-            if not op_priority:
-                continue
-
-            # Priority cannot be set 2x for the same op
-            if getattr(kernel_config.ir_op_priority, op_name):
-                raise ValueError(
-                    f"Op priority for {op_name} specified via both ir_op_priority "
-                    f"and KernelConfig.ir_op_priority, only one allowed at a time."
-                )
-
-            # Set the attribute
-            setattr(kernel_config.ir_op_priority, op_name, op_priority)
-        if any(asdict(kernel_config.ir_op_priority).values()):
-            logger.warning_once(_IR_OP_PRIORITY_DEPRECATION_MESSAGE)
+        kernel_config = self.create_kernel_config()
 
         load_config = self.create_load_config()
 

@@ -654,6 +654,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MAIN_CUDA_VERSION": lambda: (
         os.getenv("VLLM_MAIN_CUDA_VERSION", "").lower() or "13.2"
     ),
+    # Deprecated (will be removed in v0.38.0): use --float32-matmul-precision instead.
     # Controls PyTorch float32 matmul precision mode within vLLM workers.
     # Valid options mirror torch.set_float32_matmul_precision
     "VLLM_FLOAT32_MATMUL_PRECISION": env_with_choices(
@@ -2767,6 +2768,8 @@ def compile_factors() -> dict[str, object]:
         "VLLM_REQUEST_BODY_LOG_LEVEL",
         # Where Engram host tables live; the GPU views and graphs are the same.
         "VLLM_ROCM_ENGRAM_HIP_VMM",
+        # Captured via KernelConfig.float32_matmul_precision.
+        "VLLM_FLOAT32_MATMUL_PRECISION",
     }
 
     from vllm.config.utils import normalize_value

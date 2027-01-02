@@ -3,15 +3,17 @@
 import contextlib
 from collections.abc import Iterable
 from dataclasses import asdict, fields
-from typing import TYPE_CHECKING, Any, Final, Literal, get_args
+from typing import TYPE_CHECKING, Any, Final, Literal, cast, get_args
 
 from pydantic import Field, field_validator, model_validator
 
+import vllm.envs as envs
 from vllm.config.utils import (
     CompileFactors,
     RuntimeDefault,
     config,
     get_compile_factors,
+    get_from_deprecated_env_if_set,
 )
 from vllm.logger import init_logger
 
@@ -326,6 +328,8 @@ LinearBackend = Literal[
 
 
 RDNAHybridW4A16PrefillDequantMode = Literal["enable", "disable"]
+
+Float32MatmulPrecision = Literal["highest", "high", "medium"]
 
 
 @config
@@ -693,6 +697,19 @@ class KernelConfig:
     b12x_moe_uncompressed_scales: bool = False
     """Deprecated: use `enable_compressed_scales=False` instead."""
 
+    float32_matmul_precision: Float32MatmulPrecision | None = None
+    """PyTorch float32 matmul precision mode for vLLM workers (passed to
+    `torch.set_float32_matmul_precision`). Available options: "highest",
+    "high", "medium". Defaults to "highest" (or the deprecated
+    `VLLM_FLOAT32_MATMUL_PRECISION` environment variable if set)."""
+
+    @field_validator("float32_matmul_precision", mode="before")
+    @classmethod
+    def _normalize_float32_matmul_precision(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.lower()
+        return value
+
     @field_validator("moe_backend", mode="before")
     @classmethod
     def _normalize_moe_backend(cls, value: Any) -> Any:
@@ -749,6 +766,40 @@ class KernelConfig:
         # The deprecated option only turned off the B12X NVFP4 default.
         return backend_default and not self.b12x_moe_uncompressed_scales
 
+    def resolve_float32_matmul_precision(self) -> Float32MatmulPrecision:
+        """Resolve float32_matmul_precision from config, deprecated env var,
+        or default."""
+        if self.float32_matmul_precision is None:
+            if (
+                get_from_deprecated_env_if_set(
+                    "VLLM_FLOAT32_MATMUL_PRECISION",
+                    removal_version="v0.38.0",
+                    field_name="--float32-matmul-precision",
+                )
+                is not None
+            ):
+                self.float32_matmul_precision = cast(
+                    Float32MatmulPrecision,
+                    envs.VLLM_FLOAT32_MATMUL_PRECISION.lower(),
+                )
+            else:
+                self.float32_matmul_precision = "highest"
+        else:
+            valid = get_args(Float32MatmulPrecision)
+            normalized = (
+                self.float32_matmul_precision.lower()
+                if isinstance(self.float32_matmul_precision, str)
+                else self.float32_matmul_precision
+            )
+            if normalized not in valid:
+                raise ValueError(
+                    f"Invalid float32_matmul_precision="
+                    f"{self.float32_matmul_precision!r}. "
+                    f"Expected one of {list(valid)}."
+                )
+            self.float32_matmul_precision = cast(Float32MatmulPrecision, normalized)
+        return self.float32_matmul_precision
+
     def compile_factors(self, *, include_ir_impls: bool = True) -> CompileFactors:
         """Produces a hash unique to the pass configuration.
         Any new fields that affect compilation should be added to the hash.
@@ -778,6 +829,7 @@ class KernelConfig:
         from vllm.platforms import current_platform
 
         # `EngineArgs` assigns the field after construction.
+        self.resolve_float32_matmul_precision()
         validate_moe_backend(self.moe_backend)
         if vllm_config.model_config is not None:
             validate_flashinfer_moe_ep_model(

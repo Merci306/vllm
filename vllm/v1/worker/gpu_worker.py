@@ -244,8 +244,8 @@ class Worker(WorkerBase):
         )
         self._external_weight_charges = ExternalWeightCharges()
 
-        # configure float32 matmul precision according to vLLM env.
-        precision = envs.VLLM_FLOAT32_MATMUL_PRECISION
+        # configure float32 matmul precision according to kernel config.
+        precision = self.vllm_config.kernel_config.resolve_float32_matmul_precision()
         torch.set_float32_matmul_precision(precision)
 
         self.elastic_ep_executor = self._make_elastic_ep_executor()
