@@ -489,3 +489,73 @@ def _create_ragged_varlen_ref_outs(
             max_query_len=max_query_len,
         )
         yield out_ref
+
+
+@pytest.mark.parametrize("itype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("width", [4, 7])
+@pytest.mark.parametrize("q_lens_cfg", [[1, 2, 0, 4, 5], [1, 3, 5]])
+@pytest.mark.skipif(
+    current_platform.is_cpu(),
+    reason="Tests Triton _causal_conv1d_update_kernel varlen path.",
+)
+def test_causal_conv1d_update_varlen_without_spec_decoding(q_lens_cfg, width, itype):
+    """Varlen causal_conv1d_update with num_accepted_tokens=None must keep
+    state_len = width - 1 for sequences shorter than max_query_len."""
+    device = DEVICE
+    set_random_seed(0)
+    rtol, atol = (3e-4, 1e-3) if itype == torch.float32 else (1e-2, 5e-2)
+
+    dim = 64
+    batch_size = len(q_lens_cfg)
+    max_query_len = max(q_lens_cfg)
+    state_len = width - 1
+    total_entries = 10 * batch_size
+
+    q_lens = torch.tensor(q_lens_cfg, dtype=torch.int32, device=device)
+    query_start_loc = torch.cat(
+        [
+            torch.zeros(1, dtype=torch.int32, device=device),
+            torch.cumsum(q_lens, dim=0, dtype=torch.int32),
+        ]
+    )
+    total_tokens = int(q_lens.sum())
+
+    x = torch.randn(total_tokens, dim, device=device, dtype=itype)
+    conv_state = torch.randn(
+        total_entries, state_len, dim, device=device, dtype=itype
+    ).transpose(1, 2)
+    conv_state_ref = conv_state.clone()
+    weight = torch.randn(dim, width, device=device, dtype=itype)
+    bias = torch.randn(dim, device=device, dtype=itype)
+    conv_state_indices = (
+        torch.randperm(total_entries - 1, device=device)[:batch_size] + 1
+    ).to(torch.int32)
+
+    out = causal_conv1d_update(
+        x=x.clone(),
+        conv_state=conv_state,
+        weight=weight,
+        bias=bias,
+        activation="silu",
+        conv_state_indices=conv_state_indices,
+        num_accepted_tokens=None,
+        query_start_loc=query_start_loc,
+        max_query_len=max_query_len,
+    )
+
+    for i, q_len in enumerate(q_lens_cfg):
+        start = int(query_start_loc[i])
+        end = int(query_start_loc[i + 1])
+        idx = int(conv_state_indices[i])
+        if q_len == 0:
+            assert torch.equal(conv_state[idx], conv_state_ref[idx])
+            continue
+        x_seq = x[start:end].T.unsqueeze(0)  # (1, dim, q_len)
+        state_seq = conv_state_ref[idx : idx + 1].clone()
+        out_ref = causal_conv1d_update_ref(
+            x_seq, state_seq, weight, bias, activation="silu"
+        )
+        assert torch.allclose(
+            out[start:end], out_ref.squeeze(0).T, rtol=rtol, atol=atol
+        )
+        assert torch.equal(conv_state[idx], state_seq.squeeze(0))
