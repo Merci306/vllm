@@ -335,3 +335,73 @@ class TestHYV3MalformedProperties:
             "city": "Beijing",
             "date": "2026-03-30",
         }
+
+
+class _StubHYV3Tokenizer:
+    def __init__(self):
+        self.vocab = {
+            "<tool_calls>": 0,
+            "</tool_calls>": 1,
+            "<tool_call>": 2,
+            "</tool_call>": 3,
+            "<tool_sep>": 4,
+            "<arg_key>": 5,
+            "</arg_key>": 6,
+            "<arg_value>": 7,
+            "</arg_value>": 8,
+        }
+
+    def get_vocab(self):
+        return self.vocab
+
+
+class TestHYV3PriorClosingTagDoesNotCorruptStreaming:
+    """A previous </tool_call></tool_calls> in current_text must not cause
+    synthetic closing tags to be injected into subsequent streamed calls."""
+
+    def test_second_tool_calls_block_streaming(self, mock_request):
+        parser = HYV3ToolParser(_StubHYV3Tokenizer())
+        deltas = [
+            "<tool_calls>",
+            "<tool_call>",
+            "get_weather",
+            "<tool_sep>",
+            "<arg_key>city</arg_key>",
+            "<arg_value>Beijing</arg_value>",
+            "</tool_call>",
+            "</tool_calls>",
+            "<tool_calls>",
+            "<tool_call>",
+            "get_weather",
+            "<tool_sep>",
+            "<arg_key>city</arg_key>",
+            "<arg_value>Hangzhou</arg_value>",
+            "</tool_call>",
+            "</tool_calls>",
+        ]
+        results = _simulate_streaming(parser, deltas, mock_request)
+        tc = _collect_streaming_tool_calls(results)
+        assert len(tc) == 2
+        assert tc[0]["name"] == "get_weather"
+        assert json.loads(tc[0]["arguments"]) == {"city": "Beijing"}
+        assert tc[1]["name"] == "get_weather"
+        assert json.loads(tc[1]["arguments"]) == {"city": "Hangzhou"}
+
+    def test_prior_prose_closing_tags_streaming(self, mock_request):
+        parser = HYV3ToolParser(_StubHYV3Tokenizer())
+        deltas = [
+            "Close tags look like </tool_call></tool_calls>. ",
+            "<tool_calls>",
+            "<tool_call>",
+            "get_weather",
+            "<tool_sep>",
+            "<arg_key>city</arg_key>",
+            "<arg_value>Shanghai</arg_value>",
+            "</tool_call>",
+            "</tool_calls>",
+        ]
+        results = _simulate_streaming(parser, deltas, mock_request)
+        tc = _collect_streaming_tool_calls(results)
+        assert len(tc) == 1
+        assert tc[0]["name"] == "get_weather"
+        assert json.loads(tc[0]["arguments"]) == {"city": "Shanghai"}

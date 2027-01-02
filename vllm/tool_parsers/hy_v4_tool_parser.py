@@ -888,15 +888,6 @@ class HYV4ToolExtractor:
             else:
                 self._buffer += delta_text
 
-        # Encountered finish, extract valid arguments
-        if (
-            not self._bare_tool_call
-            and current_text.find(self.tool_call_end_token + self.tool_calls_end_token)
-            != -1
-            and self._buffer.find(self.tool_call_end_token) == -1
-        ):
-            self._buffer += self.tool_call_end_token + self.tool_calls_end_token
-
         # Drain every complete tool call that is already buffered so a single
         # engine delta can carry content + N tool calls (batched decode).
         while True:

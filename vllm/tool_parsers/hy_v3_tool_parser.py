@@ -431,14 +431,6 @@ class HYV3ToolParser(ToolParser):
         else:
             self._buffer += delta_text
 
-        # Encountered finish, extract valid arguments
-        if (
-            current_text.find(self.tool_call_end_token + self.tool_calls_end_token)
-            != -1
-            and self._buffer.find(self.tool_call_end_token) == -1
-        ):
-            self._buffer += self.tool_call_end_token + self.tool_calls_end_token
-
         cur_text = self._buffer
 
         # Haven't encountered tool_call start tag yet; keep buffering

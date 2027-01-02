@@ -187,3 +187,101 @@ def test_whitespace_argument_state_resets_between_calls(suffix, chunking):
         suffix,
         chunking,
     )
+
+
+def _stream_hy_v4(output: str, properties: dict, suffix: str, chunking: str):
+    tokenizer = _StubTokenizer(suffix)
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "record",
+                    "parameters": {"type": "object", "properties": properties},
+                },
+            }
+        ],
+    )
+    parser = HYV4ToolParser(tokenizer, tools=request.tools)
+    if chunking == "tokens":
+        chunks = tokenizer.pieces(output)
+    else:
+        request.tool_choice = "required"
+        tag = get_model_structural_tag(
+            "hy_v4", request.tools, "required", False, token_suffix=suffix
+        )
+        assert tag is not None
+        request.structured_outputs = StructuredOutputsParams(
+            structural_tag=tag.model_dump_json()
+        )
+        chunks = list(output)
+
+    names: list[tuple[int, str]] = []
+    args_by_idx: dict[int, str] = {}
+    content_parts: list[str] = []
+    previous_text = ""
+    previous_ids: list[int] = []
+    for chunk in chunks:
+        delta_ids = tokenizer.encode(chunk)
+        current_ids = previous_ids + delta_ids
+        current_text = previous_text + chunk
+        delta = parser.extract_tool_calls_streaming(
+            previous_text,
+            current_text,
+            chunk,
+            previous_ids,
+            current_ids,
+            delta_ids,
+            request,
+        )
+        previous_text, previous_ids = current_text, current_ids
+        if delta is None:
+            continue
+        if delta.content:
+            content_parts.append(delta.content)
+        for tc in delta.tool_calls or []:
+            assert tc.function is not None
+            if tc.function.name is not None:
+                names.append((tc.index, tc.function.name))
+            args_by_idx[tc.index] = args_by_idx.get(tc.index, "") + (
+                tc.function.arguments or ""
+            )
+
+    parsed_args = [json.loads(args_by_idx[i]) for i in sorted(args_by_idx)]
+    return "".join(content_parts), names, parsed_args
+
+
+@pytest.mark.parametrize("chunking", ["tokens", "characters"])
+def test_streaming_second_tool_calls_block_not_corrupted(suffix, chunking):
+    """A completed </tool_call></tool_calls> in current_text must not inject a
+    synthetic closer into a later streamed tool call."""
+    output = (
+        f"<tool_calls{suffix}>{_tool_call([('city', 'Tokyo')], suffix)}"
+        f"</tool_calls{suffix}>"
+        f"<tool_calls{suffix}>{_tool_call([('city', 'Paris')], suffix)}"
+        f"</tool_calls{suffix}>"
+    )
+    _, names, parsed_args = _stream_hy_v4(
+        output, {"city": {"type": "string"}}, suffix, chunking
+    )
+    assert names == [(0, "record"), (1, "record")]
+    assert parsed_args == [{"city": "Tokyo"}, {"city": "Paris"}]
+
+
+@pytest.mark.parametrize("chunking", ["tokens", "characters"])
+def test_streaming_prior_prose_closing_tags_do_not_corrupt_tool_call(suffix, chunking):
+    """Literal </tool_call></tool_calls> in preceding prose must not corrupt
+    the streamed tool call that follows."""
+    output = (
+        f"Example closer: </tool_call{suffix}></tool_calls{suffix}>.\n"
+        f"<tool_calls{suffix}>{_tool_call([('city', 'Berlin')], suffix)}"
+        f"</tool_calls{suffix}>"
+    )
+    content, names, parsed_args = _stream_hy_v4(
+        output, {"city": {"type": "string"}}, suffix, chunking
+    )
+    assert "Example closer:" in content
+    assert names == [(0, "record")]
+    assert parsed_args == [{"city": "Berlin"}]
