@@ -183,15 +183,69 @@ void dynamic_per_token_quant_impl(fp8_t* __restrict__ out,
         }                                                                    \
       })
 
-void check_fp8_quant_args(const torch::Tensor& out,
-                          const torch::Tensor& input) {
-  TORCH_CHECK(input.dim() >= 2 && input.is_cpu() && out.is_cpu(),
-              "fp8 quant expects CPU tensors with at least 2 dims");
+int64_t leading_numel(const torch::Tensor& t) {
+  int64_t n = 1;
+  for (int64_t d = 0; d < t.dim() - 1; ++d) {
+    n *= t.size(d);
+  }
+  return n;
+}
+
+// Returns the constant stride between consecutive flattened rows
+// [0, ..., leading_numel(t) - 1], or std::nullopt if leading dimensions
+// cannot be flattened into a single row stride (e.g., sliced or transposed
+// 3D+ views).
+std::optional<int64_t> flat_row_stride(const torch::Tensor& t) {
+  if (t.numel() == 0) {
+    return 0;
+  }
+  int64_t d = t.dim() - 2;
+  while (d >= 0 && t.size(d) == 1) {
+    --d;
+  }
+  if (d < 0) {
+    return 0;
+  }
+  const int64_t row_stride = t.stride(d);
+  int64_t expected_stride = row_stride * t.size(d);
+  for (--d; d >= 0; --d) {
+    if (t.size(d) > 1) {
+      if (t.stride(d) != expected_stride) {
+        return std::nullopt;
+      }
+      expected_stride *= t.size(d);
+    }
+  }
+  return row_stride;
+}
+
+struct Fp8QuantArgs {
+  int64_t num_tokens;
+  int64_t hidden_size;
+  int64_t in_row_stride;
+  int64_t out_row_stride;
+};
+
+Fp8QuantArgs check_fp8_quant_args(const torch::Tensor& out,
+                                  const torch::Tensor& input) {
+  TORCH_CHECK(
+      input.dim() >= 2 && out.dim() >= 2 && input.is_cpu() && out.is_cpu(),
+      "fp8 quant expects CPU tensors with at least 2 dims");
   TORCH_CHECK(input.stride(-1) == 1 && out.stride(-1) == 1,
               "last dimension of input and output must be contiguous");
-  TORCH_CHECK(out.size(-1) == input.size(-1) &&
-                  out.numel() / out.size(-1) >= input.numel() / input.size(-1),
+  const int64_t hidden_size = input.size(-1);
+  const int64_t num_tokens = leading_numel(input);
+  TORCH_CHECK(out.size(-1) == hidden_size && leading_numel(out) >= num_tokens,
               "output must match input hidden size and hold all tokens");
+  const auto in_row_stride = flat_row_stride(input);
+  const auto out_row_stride = flat_row_stride(out);
+  TORCH_CHECK(in_row_stride.has_value() && out_row_stride.has_value(),
+              "leading dimensions of input and output must have a uniform "
+              "row stride");
+  TORCH_CHECK(
+      num_tokens <= 1 || hidden_size == 0 || *out_row_stride >= hidden_size,
+      "output rows must not overlap");
+  return {num_tokens, hidden_size, *in_row_stride, *out_row_stride};
 }
 
 }  // namespace
@@ -199,31 +253,44 @@ void check_fp8_quant_args(const torch::Tensor& out,
 void static_scaled_fp8_quant(
     torch::Tensor& out, const torch::Tensor& input, const torch::Tensor& scale,
     const std::optional<std::vector<int64_t>>& opt_group_shape) {
-  check_fp8_quant_args(out, input);
-  TORCH_CHECK(scale.scalar_type() == at::kFloat, "scale must be float32");
+  const auto args = check_fp8_quant_args(out, input);
+  TORCH_CHECK(scale.is_cpu() && scale.scalar_type() == at::kFloat,
+              "scale must be a float32 CPU tensor");
 
-  const int64_t hidden_size = input.size(-1);
-  const int64_t num_tokens = input.numel() / hidden_size;
+  const int64_t num_tokens = args.num_tokens;
+  const int64_t hidden_size = args.hidden_size;
   int64_t group_m = num_tokens;
   int64_t group_n = hidden_size;
   int64_t scale_stride_i = 0;
   int64_t scale_stride_j = 0;
 
-  auto resolve_group_shape = [&]() {
-    TORCH_CHECK(opt_group_shape.has_value() && opt_group_shape->size() == 2,
-                "group_shape with exactly 2 elements is required");
-    group_m = (*opt_group_shape)[0] == -1 ? num_tokens : (*opt_group_shape)[0];
-    group_n = (*opt_group_shape)[1] == -1 ? hidden_size : (*opt_group_shape)[1];
-  };
-
   if (scale.dim() == 0 || (scale.dim() == 1 && scale.numel() == 1)) {
     // per-tensor
   } else if (scale.dim() == 1) {
-    resolve_group_shape();
-    const int64_t scale_m = num_tokens / group_m;
-    const int64_t scale_n = hidden_size / group_n;
-    TORCH_CHECK(num_tokens % group_m == 0 && hidden_size % group_n == 0,
-                "input shape must be divisible by group_shape");
+    TORCH_CHECK(opt_group_shape.has_value() && opt_group_shape->size() == 2,
+                "group_shape with exactly 2 elements is required");
+    const int64_t opt_m = (*opt_group_shape)[0];
+    const int64_t opt_n = (*opt_group_shape)[1];
+    TORCH_CHECK((opt_m == -1 || opt_m > 0) && (opt_n == -1 || opt_n > 0),
+                "group_shape elements must be positive or -1");
+    int64_t scale_m = 1;
+    if (opt_m == -1) {
+      group_m = num_tokens;
+    } else {
+      TORCH_CHECK(num_tokens % opt_m == 0,
+                  "input shape must be divisible by group_shape");
+      group_m = opt_m;
+      scale_m = num_tokens / opt_m;
+    }
+    int64_t scale_n = 1;
+    if (opt_n == -1) {
+      group_n = hidden_size;
+    } else {
+      TORCH_CHECK(hidden_size % opt_n == 0,
+                  "input shape must be divisible by group_shape");
+      group_n = opt_n;
+      scale_n = hidden_size / opt_n;
+    }
     TORCH_CHECK(scale.numel() == scale_m * scale_n,
                 "1D scale length does not match group_shape");
     TORCH_CHECK(scale_m == 1 || scale_n == 1,
@@ -235,51 +302,64 @@ void static_scaled_fp8_quant(
       scale_stride_i = scale.stride(0);
     }
   } else if (scale.dim() == 2) {
+    const int64_t scale_m = scale.size(0);
+    const int64_t scale_n = scale.size(1);
     TORCH_CHECK(
-        num_tokens % scale.size(0) == 0 && hidden_size % scale.size(1) == 0,
+        (scale_m == 0 ? num_tokens == 0 : num_tokens % scale_m == 0) &&
+            (scale_n == 0 ? hidden_size == 0 : hidden_size % scale_n == 0),
         "input shape must be divisible by 2D scale shape");
-    group_m = num_tokens / scale.size(0);
-    group_n = hidden_size / scale.size(1);
-    scale_stride_i = scale.stride(0);
-    scale_stride_j = scale.stride(1);
+    if (num_tokens > 0 && hidden_size > 0) {
+      group_m = num_tokens / scale_m;
+      group_n = hidden_size / scale_n;
+      scale_stride_i = scale.stride(0);
+      scale_stride_j = scale.stride(1);
+    }
   } else {
     TORCH_CHECK(false, "scale must be 0D, 1D, or 2D, got ", scale.dim(), "D");
   }
 
   DISPATCH_FP8_QUANT(
       out.scalar_type(), input.scalar_type(), "static_scaled_fp8_quant", [&] {
+        if (num_tokens == 0 || hidden_size == 0) {
+          return;
+        }
         static_quant_impl<scalar_t, fp8_t>(
             out.data_ptr<fp8_t>(), input.const_data_ptr<scalar_t>(),
             scale.const_data_ptr<float>(), num_tokens, hidden_size,
-            input.stride(-2), out.stride(-2), group_m, group_n, scale_stride_i,
-            scale_stride_j);
+            args.in_row_stride, args.out_row_stride, group_m, group_n,
+            scale_stride_i, scale_stride_j);
       });
 }
 
 void dynamic_per_token_scaled_fp8_quant(
     torch::Tensor& out, const torch::Tensor& input, torch::Tensor& scale,
     const std::optional<torch::Tensor>& scale_ub) {
-  check_fp8_quant_args(out, input);
-  TORCH_CHECK(scale.scalar_type() == at::kFloat && scale.is_contiguous(),
-              "scale must be a contiguous float32 tensor");
+  const auto args = check_fp8_quant_args(out, input);
+  TORCH_CHECK(scale.is_cpu() && scale.scalar_type() == at::kFloat &&
+                  scale.is_contiguous(),
+              "scale must be a contiguous float32 CPU tensor");
 
-  const int64_t hidden_size = input.size(-1);
-  const int64_t num_tokens = input.numel() / hidden_size;
+  const int64_t num_tokens = args.num_tokens;
+  const int64_t hidden_size = args.hidden_size;
   TORCH_CHECK(scale.numel() >= num_tokens,
               "scale must hold one element per token");
   const float* scale_ub_ptr = nullptr;
   if (scale_ub.has_value()) {
-    TORCH_CHECK(scale_ub->scalar_type() == at::kFloat && scale_ub->numel() == 1,
-                "scale_ub must be a single float32 element");
+    TORCH_CHECK(scale_ub->is_cpu() && scale_ub->scalar_type() == at::kFloat &&
+                    scale_ub->numel() == 1,
+                "scale_ub must be a single float32 CPU element");
     scale_ub_ptr = scale_ub->const_data_ptr<float>();
   }
 
   DISPATCH_FP8_QUANT(out.scalar_type(), input.scalar_type(),
                      "dynamic_per_token_scaled_fp8_quant", [&] {
+                       if (num_tokens == 0) {
+                         return;
+                       }
                        dynamic_per_token_quant_impl<scalar_t, fp8_t>(
                            out.data_ptr<fp8_t>(), scale.data_ptr<float>(),
                            input.const_data_ptr<scalar_t>(), scale_ub_ptr,
-                           num_tokens, hidden_size, input.stride(-2),
-                           out.stride(-2));
+                           num_tokens, hidden_size, args.in_row_stride,
+                           args.out_row_stride);
                      });
 }

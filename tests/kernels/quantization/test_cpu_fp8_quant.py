@@ -103,3 +103,130 @@ def test_static_fp8_quant_saturates_per_tensor(dtype: torch.dtype) -> None:
 
     fp8_max = torch.finfo(FP8_DTYPE).max
     assert out.float().tolist() == [[fp8_max, -fp8_max, 1.0, 0.0]]
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@torch.inference_mode()
+def test_fp8_quant_valid_3d_views(dtype: torch.dtype) -> None:
+    """Contiguous, column-sliced, and size-1 sliced 3D views must match reference."""
+    set_random_seed(0)
+    base = torch.rand(4, 6, 128, dtype=dtype) + 1e-6
+    scale = torch.tensor([0.5], dtype=torch.float32)
+
+    for view in [
+        base,
+        base[:, :, :64],
+        base[:, :1, :],
+        base[:, :1, :64],
+    ]:
+        out = torch.empty_like(view, dtype=FP8_DTYPE)
+        ref = torch.empty_like(view, dtype=FP8_DTYPE)
+        torch.ops._C.static_scaled_fp8_quant(out, view, scale)
+        torch.ops._C.static_scaled_fp8_quant(ref, view.contiguous(), scale)
+        torch.testing.assert_close(out.float(), ref.float())
+
+        num_tokens = view.numel() // view.size(-1)
+        dyn_out = torch.empty_like(view, dtype=FP8_DTYPE)
+        dyn_ref = torch.empty_like(view, dtype=FP8_DTYPE)
+        dyn_scale = torch.empty(num_tokens, dtype=torch.float32)
+        dyn_ref_scale = torch.empty(num_tokens, dtype=torch.float32)
+        torch.ops._C.dynamic_per_token_scaled_fp8_quant(dyn_out, view, dyn_scale, None)
+        torch.ops._C.dynamic_per_token_scaled_fp8_quant(
+            dyn_ref, view.contiguous(), dyn_ref_scale, None
+        )
+        torch.testing.assert_close(dyn_scale, dyn_ref_scale)
+        torch.testing.assert_close(dyn_out.float(), dyn_ref.float())
+
+
+@torch.inference_mode()
+def test_fp8_quant_rejects_non_uniform_3d_and_overlapping_views() -> None:
+    """Non-uniform 3D+ strides, 1D outputs, and overlapping outputs must error."""
+    scale = torch.tensor([1.0], dtype=torch.float32)
+
+    bad_inputs = [
+        torch.randn(2, 6, 64)[:, :3, :],
+        torch.randn(2, 4, 64).transpose(0, 1),
+        torch.randn(2, 5, 3, 64)[:, :1, :, :],
+        torch.randn(1, 4, 64).expand(2, 4, 64),
+    ]
+    for bad_in in bad_inputs:
+        out = torch.empty(bad_in.shape, dtype=FP8_DTYPE)
+        with pytest.raises(RuntimeError, match="uniform row stride"):
+            torch.ops._C.static_scaled_fp8_quant(out, bad_in, scale)
+        tok_scale = torch.empty(bad_in.numel() // 64, dtype=torch.float32)
+        with pytest.raises(RuntimeError, match="uniform row stride"):
+            torch.ops._C.dynamic_per_token_scaled_fp8_quant(
+                out, bad_in, tok_scale, None
+            )
+
+    out_full = torch.zeros(2, 6, 64, dtype=FP8_DTYPE)
+    x_good = torch.ones(2, 3, 64, dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="uniform row stride"):
+        torch.ops._C.static_scaled_fp8_quant(out_full[:, :3, :], x_good, scale)
+    assert (out_full.view(torch.uint8) == 0).all()
+
+    with pytest.raises(RuntimeError, match="at least 2 dims"):
+        torch.ops._C.static_scaled_fp8_quant(
+            torch.empty(64, dtype=FP8_DTYPE), torch.ones(1, 64), scale
+        )
+
+    expanded_out = torch.empty(1, 64, dtype=FP8_DTYPE).expand(4, 64)
+    with pytest.raises(RuntimeError, match="overlap"):
+        torch.ops._C.static_scaled_fp8_quant(expanded_out, torch.ones(4, 64), scale)
+    with pytest.raises(RuntimeError, match="overlap"):
+        torch.ops._C.dynamic_per_token_scaled_fp8_quant(
+            expanded_out, torch.ones(4, 64), torch.empty(4), None
+        )
+
+
+@torch.inference_mode()
+def test_fp8_quant_zero_sized_dims_and_invalid_group_shapes() -> None:
+    """Zero-sized dims and invalid group/scale shapes must not divide by zero."""
+    scale = torch.tensor([1.0], dtype=torch.float32)
+
+    # Empty batch (num_tokens == 0) across per-tensor, 1D, 2D, and dynamic modes.
+    x_empty_tok = torch.empty(0, 64, dtype=torch.bfloat16)
+    out_empty_tok, _ = ops.scaled_fp8_quant(x_empty_tok, scale=scale)
+    assert out_empty_tok.shape == (0, 64)
+
+    out_pc, _ = ops.scaled_fp8_quant(
+        x_empty_tok, scale=torch.ones(64, dtype=torch.float32), group_shape=(-1, 1)
+    )
+    assert out_pc.shape == (0, 64)
+
+    out_pt, _ = ops.scaled_fp8_quant(
+        x_empty_tok, scale=torch.empty(0, dtype=torch.float32), group_shape=(1, -1)
+    )
+    assert out_pt.shape == (0, 64)
+
+    out_2d, _ = ops.scaled_fp8_quant(
+        x_empty_tok, scale=torch.empty(0, 2, dtype=torch.float32)
+    )
+    assert out_2d.shape == (0, 64)
+
+    out_dyn, dyn_scale = ops.scaled_fp8_quant(
+        x_empty_tok, use_per_token_if_dynamic=True
+    )
+    assert out_dyn.shape == (0, 64)
+    assert dyn_scale.shape == (0, 1)
+
+    # Zero hidden size (hidden_size == 0).
+    x_empty_hid = torch.empty(4, 0, dtype=torch.float32)
+    out_hid, _ = ops.scaled_fp8_quant(x_empty_hid, scale=scale)
+    assert out_hid.shape == (4, 0)
+    out_hid_dyn, scale_hid_dyn = ops.scaled_fp8_quant(
+        x_empty_hid, use_per_token_if_dynamic=True
+    )
+    assert out_hid_dyn.shape == (4, 0)
+    assert scale_hid_dyn.shape == (4, 1)
+
+    # Invalid zero/negative group_shape and zero-sized 2D scale on non-empty input.
+    x = torch.ones(4, 64, dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="positive or -1"):
+        ops.scaled_fp8_quant(x, scale=torch.ones(4), group_shape=(0, -1))
+    with pytest.raises(RuntimeError, match="positive or -1"):
+        ops.scaled_fp8_quant(x, scale=torch.ones(4), group_shape=(-2, -1))
+    with pytest.raises(RuntimeError, match="divisible by 2D scale"):
+        ops.scaled_fp8_quant(x, scale=torch.empty(0, 2, dtype=torch.float32))
+    with pytest.raises(RuntimeError, match="divisible by 2D scale"):
+        ops.scaled_fp8_quant(x, scale=torch.empty(4, 0, dtype=torch.float32))
