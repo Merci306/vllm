@@ -147,3 +147,59 @@ def test_store_matches_reference(dtype, head_dim, num_kv_heads, num_tokens):
             f"got:      {v_scale_bytes[ti].cpu().numpy().tolist()}\n"
             f"expected: {ref_v.scale_bytes[ti].cpu().numpy().tolist()}"
         )
+
+
+def test_store_padded_multilayer_preserves_storage_offset():
+    """Non-contiguous multi-layer padded KV caches must write into their own layer."""
+    device = torch.device("cuda")
+    set_random_seed(0xF9)
+
+    num_layers, num_blocks, block_size, num_kv_heads, head_dim = 2, 2, 32, 2, 128
+    num_tokens = 8
+    slot_b = slot_size(head_dim)
+    padded_page_bytes = block_size * num_kv_heads * slot_b + 128
+
+    backing = torch.zeros(
+        num_layers, num_blocks, padded_page_bytes, dtype=torch.uint8, device=device
+    )
+    layers_bhnc = torch.as_strided(
+        backing,
+        size=(num_layers, num_blocks, num_kv_heads, block_size, slot_b),
+        stride=(
+            num_blocks * padded_page_bytes,
+            padded_page_bytes,
+            slot_b,
+            num_kv_heads * slot_b,
+            1,
+        ),
+    )
+    # Match TurboQuantAttentionImpl: (B, H, N, C) -> (B, N, H, C)
+    layer0 = layers_bhnc[0].transpose(1, 2)
+    layer1 = layers_bhnc[1].transpose(1, 2)
+    assert not layer1.is_contiguous()
+    assert layer1.storage_offset() > 0
+
+    key = torch.randn(
+        num_tokens, num_kv_heads, head_dim, dtype=torch.bfloat16, device=device
+    )
+    value = torch.randn(
+        num_tokens, num_kv_heads, head_dim, dtype=torch.bfloat16, device=device
+    )
+    slot_mapping = torch.arange(num_tokens, dtype=torch.int64, device=device)
+
+    ultraquant_store(key, value, layer1, slot_mapping)
+    torch.accelerator.synchronize()
+
+    assert (backing[0] == 0).all(), (
+        "Layer 1 store corrupted Layer 0's region of the shared KV buffer"
+    )
+    ref_k = ultraquant_encode(key, rotate=True)
+    ref_v = ultraquant_encode(value, rotate=False)
+    k_codes, k_scales, v_codes, v_scales = _read_codes_and_scales(
+        layer1, slot_mapping, num_kv_heads, head_dim
+    )
+    assert torch.equal(k_codes, ref_k.codes_packed)
+    assert torch.equal(k_scales, ref_k.scale_bytes)
+    assert torch.equal(v_codes, ref_v.codes_packed)
+    assert torch.equal(v_scales, ref_v.scale_bytes)
+    assert (layer0 == 0).all()
